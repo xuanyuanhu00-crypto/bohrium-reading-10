@@ -245,6 +245,7 @@ def validate_note(bundle, source=None, output_directory=None):
             raise ValueError(f"run.{field}: expected a timestamp with a time zone")
     documents = index_records(bundle["documents"], "document_id")
     evidence = index_records(bundle["evidence"], "evidence_id")
+    source_lines = {}
     for identity, document in documents.items():
         file_path = document.get("file", {}).get("path")
         if file_path and (PurePosixPath(file_path).is_absolute() or PureWindowsPath(file_path).drive or
@@ -257,9 +258,12 @@ def validate_note(bundle, source=None, output_directory=None):
                 source_path.relative_to(base)
             except ValueError:
                 raise ValueError(f"{identity}.file.path: source resolves outside the note directory")
-            actual_digest = sha256(source_path.read_bytes()).hexdigest()
+            payload = source_path.read_bytes()
+            actual_digest = sha256(payload).hexdigest()
             if actual_digest != document["file"]["sha256"]:
                 raise ValueError(f"{identity}.file.sha256: source file content does not match the declared hash")
+            if document["file"].get("media_type", "").startswith("text/"):
+                source_lines[identity] = payload.decode("utf-8-sig").splitlines()
         for block in document.get("blocks", []):
             check_ids(block["evidence_ids"], evidence, f"{identity}.blocks")
             if any(evidence[evidence_id]["document_id"] != identity for evidence_id in block["evidence_ids"]):
@@ -267,6 +271,14 @@ def validate_note(bundle, source=None, output_directory=None):
     for identity, record in evidence.items():
         check_ids([record["document_id"]], documents, identity)
         check_locator(record["locator"], documents[record["document_id"]], identity)
+        locator = record["locator"]
+        lines = source_lines.get(record["document_id"])
+        if locator["kind"] == "markdown_line" and lines is not None:
+            first, last = locator["line_start"], locator["line_end"]
+            excerpt = record.get("excerpt", {}).get("text", "")
+            if last > len(lines) or (excerpt and " ".join(excerpt.split()) not in
+                                     " ".join("\n".join(lines[first - 1:last]).split())):
+                raise ValueError(f"{identity}: excerpt does not match the cited source lines")
 
     claims = index_records(bundle["claims"], "claim_id")
     human_claim_ids = check_claims(claims, evidence, run["run_id"])

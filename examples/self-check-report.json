@@ -1,6 +1,6 @@
 {
   "scope": "Offline synthetic development self-check; no model or network calls.",
-  "source_sha256": "a71d42751724152cd40332f253462d7f0e989c316ecc4deb0babe5bb8c658690",
+  "source_sha256": "2635f0bff265e0429eb690fb0988dc6f3308f86adbe880a766ec867abf489cec",
   "passed": true,
   "checks": [
     {
