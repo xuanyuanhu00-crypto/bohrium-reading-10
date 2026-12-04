@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from case_contract import complete, load
+from validate_note import validate_note
 
 def read_object(path):
     data = load(path)
@@ -13,7 +14,8 @@ def read_object(path):
     return data
 
 
-def assemble(case, note, supplied):
+def assemble(case, note, supplied, *, note_dir=None, source=None):
+    validate_note(note, source=source, output_directory=note_dir)
     case_id = case["case_id"]
     sources = [
         {
@@ -34,7 +36,7 @@ def assemble(case, note, supplied):
         "status_reason": note["run"]["scope"],
         "sources": sources,
         "uncertainty": [*note["issues"], *supplied.get("uncertainty", [])],
-        "not_reported": list(supplied.get("not_reported", [])),
+        "not_reported": [*note.get("not_reported", []), *supplied.get("not_reported", [])],
         "change_records": [
             {"field": "status", "from": note["run"]["status"], "to": status,
              "reason": "Mapped note run status to case result."}
@@ -46,7 +48,13 @@ def assemble(case, note, supplied):
         "claims": note["claims"],
         "evidence": note["evidence"],
         "note": note["note"],
+        "limitations": note.get("limitations", []),
     })
+    protected = {"documents", "sections", "claims", "evidence", "note", "sources"}
+    overridden = protected & supplied.keys()
+    if overridden:
+        raise ValueError("supplied fields cannot override checked note content: " +
+                         ", ".join(sorted(overridden)))
     values = {name: value for name, value in supplied.items() if name not in {"uncertainty", "not_reported"}}
     return complete(case, result, values)
 
@@ -57,12 +65,17 @@ def main():
     parser.add_argument("note", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--fields", type=Path)
+    parser.add_argument("--source-bundle", type=Path)
     args = parser.parse_args()
     try:
+        inputs = [path for path in (args.case, args.note, args.fields, args.source_bundle) if path]
+        if str(args.output.resolve()).casefold() in {str(path.resolve()).casefold() for path in inputs}:
+            raise ValueError("output must differ from every input file")
         case = read_object(args.case)
         note = read_object(args.note)
         supplied = read_object(args.fields) if args.fields else {}
-        result = assemble(case, note, supplied)
+        source = read_object(args.source_bundle) if args.source_bundle else None
+        result = assemble(case, note, supplied, note_dir=args.note.parent, source=source)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except (KeyError, TypeError, ValueError, OSError) as error:

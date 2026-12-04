@@ -2,8 +2,11 @@
 
 import argparse
 from datetime import datetime
+from decimal import Decimal
 import json
+from hashlib import sha256
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import sys
 
 from jsonschema import Draft202012Validator
@@ -17,10 +20,27 @@ CLAIM_KINDS = {
     "human_insight": "researcher_inference",
     "unverified_hypothesis": "proposed",
 }
+NUMERIC = re.compile(r"(?<![a-z0-9_.+-])[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?(?!\d|\.\d)", re.I)
+INTERPRETATION = re.compile(
+    r"\b(?:attribut\w*|suggest\w*|interpret\w*|explain\w*|because|due to|"
+    r"may|might|likely|implies|indicat\w*|hypothes\w*)\b|"
+    r"归因|表明|说明|解释|由于|因此|可能|推测", re.I
+)
+OBSERVATION_INTERPRETATION = re.compile(
+    r"\b(?:attributed to|suggests? that|explained by|because|due to|sole cause|only cause|"
+    r"hypothesi[sz]ed|caus\w+|leads? to|driven by|responsible for)\b|归因于|由于|因此|"
+    r"唯一原因|仅由|推测|导致|所致", re.I
+)
+LIMITATION_CUE = re.compile(
+    r"\b(?:not (?:evaluated|assessed|tested|measured|observed|investigated)|"
+    r"no significant|failed to|limitations?|future work|remains? (?:unclear|unresolved|"
+    r"unaddressed|open)|did not (?:improve|increase|reduce|change))\b|"
+    r"局限|不足|尚未评估|未评估|未能|不显著|有待", re.I
+)
 
 
 def load_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def index_records(records, key):
@@ -52,6 +72,113 @@ def check_locator(locator, document, field):
             raise ValueError(f"{field}.bbox: invalid normalized region")
 
 
+def linked_excerpts(claim, evidence, relations=None):
+    excerpts = []
+    for link in claim["evidence_links"]:
+        if relations is not None and link["relation"] not in relations:
+            continue
+        record = evidence[link["evidence_id"]]
+        text = record.get("excerpt", {}).get("text", "").strip()
+        if not text:
+            raise ValueError(
+                f"{claim['claim_id']}: linked evidence {link['evidence_id']} lacks a verbatim excerpt"
+            )
+        excerpts.append(text)
+    return excerpts
+
+
+def numeric_tokens(text):
+    return {Decimal(token) for token in NUMERIC.findall(text)}
+
+
+QUANTITY = re.compile(
+    r"(?<![a-z0-9_.+-])(?P<value>[+-]?\d+(?:\.\d+)?)\s*"
+    r"(?P<unit>%|°C|MPa|GPa|Pa|mV|V|mA|A|days?|d|hours?|h|weeks?|w|years?|y)(?![a-z])",
+    re.I,
+)
+
+
+def quantities(text):
+    records = []
+    for match in QUANTITY.finditer(text):
+        unit = match.group("unit").lower()
+        unit = {"day": "d", "days": "d", "hour": "h", "hours": "h",
+                "week": "w", "weeks": "w", "year": "y", "years": "y"}.get(unit, unit)
+        records.append((Decimal(match.group("value")), unit))
+    return records
+
+
+CONDITION_UNITS = {"d", "h", "w", "y", "°c"}
+
+
+def check_condition_value_pairs(claim, support_text):
+    """Condition–value fidelity for direct observations.
+
+    1. Statement carries one explicit condition (time/temperature): the claimed
+       values must be paired with that condition in the same source clause.
+    2. Statement carries a value but no condition: if the supporting clause
+       pairs the value with an explicit condition, the statement must keep it —
+       a bare value stripped of its boundary is a misquote.
+    """
+    statement_quantities = quantities(claim["statement"])
+    conditions = [item for item in statement_quantities if item[1] in CONDITION_UNITS]
+    values = [item for item in statement_quantities if item not in conditions]
+    clauses = [clause for clause in re.split(r"[;\n]+|(?<=[.!?])\s+", support_text)
+               if clause.strip()]
+    if len(conditions) == 1 and values:
+        condition = conditions[0]
+        matching = [clause for clause in clauses if condition in quantities(clause)]
+        if matching and not any(all(value in quantities(clause) for value in values)
+                                for clause in matching):
+            raise ValueError(
+                f"{claim['claim_id']}: condition-value mismatch; {condition[0]} {condition[1]} "
+                "is not paired with the claimed value in the same supporting clause"
+            )
+    if not conditions and values:
+        for clause in clauses:
+            clause_quantities = quantities(clause)
+            clause_conditions = [item for item in clause_quantities
+                                 if item[1] in CONDITION_UNITS]
+            if clause_conditions and any(value in clause_quantities for value in values):
+                raise ValueError(
+                    f"{claim['claim_id']}: boundary condition omitted; the supporting "
+                    "clause pairs the claimed value with an explicit condition "
+                    f"({', '.join(f'{c[0]} {c[1]}' for c in clause_conditions)}) that the "
+                    "statement must retain"
+                )
+
+
+def check_claim_semantics(claim, evidence):
+    claim_id = claim["claim_id"]
+    epistemic = claim["epistemic_kind"]
+    if not claim["evidence_links"]:
+        return
+    linked_excerpts(claim, evidence)  # Every cited source must contain checkable text.
+    if epistemic not in {"direct_observation", "author_interpretation"}:
+        return
+    support = linked_excerpts(claim, evidence, {"support"})
+    support_text = "\n".join(support)
+    context = json.dumps(claim.get("context", {}), ensure_ascii=False)
+    missing = numeric_tokens(claim["statement"] + " " + context) - numeric_tokens(support_text)
+    if missing:
+        raise ValueError(
+            f"{claim_id}: numeric values/conditions absent from support excerpts: "
+            + ", ".join(sorted(map(str, missing)))
+        )
+    if epistemic == "direct_observation":
+        check_condition_value_pairs(claim, support_text)
+    if epistemic == "direct_observation" and OBSERVATION_INTERPRETATION.search(claim["statement"]):
+        raise ValueError(
+            f"{claim_id}: direct_observation contains attribution or sole-cause wording; "
+            "use author_interpretation or ai_inference"
+        )
+    if epistemic == "author_interpretation" and not INTERPRETATION.search(support_text):
+        raise ValueError(
+            f"{claim_id}: author_interpretation needs explicit attribution/interpretation "
+            "wording in a supporting excerpt; statement wording alone is insufficient"
+        )
+
+
 def check_claims(claims, evidence, run_id):
     human_claim_ids = set()
     for claim_id, claim in claims.items():
@@ -72,6 +199,7 @@ def check_claims(claims, evidence, run_id):
             human_claim_ids.add(claim_id)
         elif "human_input" in claim:
             raise ValueError(f"{claim_id}: human input field requires kind human_insight")
+        check_claim_semantics(claim, evidence)
         status = claim["review_status"]
         if epistemic == "unverified_hypothesis" and status == "verified":
             raise ValueError(f"{claim_id}: an unverified hypothesis cannot be verified")
@@ -122,6 +250,16 @@ def validate_note(bundle, source=None, output_directory=None):
         if file_path and (PurePosixPath(file_path).is_absolute() or PureWindowsPath(file_path).drive or
                           "\\" in file_path or ".." in PurePosixPath(file_path).parts):
             raise ValueError(f"{identity}.file.path: expected a portable relative path")
+        if output_directory is not None and file_path:
+            base = output_directory.resolve()
+            source_path = (base / file_path).resolve()
+            try:
+                source_path.relative_to(base)
+            except ValueError:
+                raise ValueError(f"{identity}.file.path: source resolves outside the note directory")
+            actual_digest = sha256(source_path.read_bytes()).hexdigest()
+            if actual_digest != document["file"]["sha256"]:
+                raise ValueError(f"{identity}.file.sha256: source file content does not match the declared hash")
         for block in document.get("blocks", []):
             check_ids(block["evidence_ids"], evidence, f"{identity}.blocks")
             if any(evidence[evidence_id]["document_id"] != identity for evidence_id in block["evidence_ids"]):
@@ -132,6 +270,28 @@ def validate_note(bundle, source=None, output_directory=None):
 
     claims = index_records(bundle["claims"], "claim_id")
     human_claim_ids = check_claims(claims, evidence, run["run_id"])
+
+    # 负结果与局限：可选 limitations 数组登记原文的负结果/局限条目；
+    # 若证据摘录本身含局限线索却未登记任何条目，视为遗漏（成功笔记）。
+    limitations = bundle.get("limitations", [])
+    for index, item in enumerate(limitations):
+        field = f"limitations[{index}]"
+        check_ids(item.get("claim_ids", []), claims, field)
+        check_ids(item.get("evidence_ids", []), evidence, field)
+        check_ids(item["document_ids"], documents, field)
+        for evidence_id in item.get("evidence_ids", []):
+            if evidence[evidence_id]["document_id"] not in item["document_ids"]:
+                raise ValueError(f"{field}: evidence belongs outside the declared documents")
+    if run["status"] == "succeeded":
+        cue_sources = [
+            record["excerpt"]["text"] for record in evidence.values()
+            if record.get("excerpt") and LIMITATION_CUE.search(record["excerpt"]["text"])
+        ]
+        if cue_sources and not limitations and not bundle.get("not_reported"):
+            raise ValueError(
+                "limitations: source excerpts contain limitation/negative-result cues "
+                "but neither limitations nor not_reported records any entry"
+            )
     covered_claims = set()
     for section in bundle["note"]["sections"]:
         check_ids(section["claim_ids"], claims, f"note.sections[{section['title']}]")
@@ -162,6 +322,13 @@ def validate_note(bundle, source=None, output_directory=None):
                 check_ids([issue[field]], index, f"issues.{issue['code']}.{field}")
         if "locator" in issue and "document_id" in issue:
             check_locator(issue["locator"], documents[issue["document_id"]], f"issues.{issue['code']}.locator")
+    for index, item in enumerate(bundle.get("not_reported", [])):
+        field = f"not_reported[{index}]"
+        check_ids(item["document_ids"], documents, field)
+        check_ids(item.get("evidence_ids", []), evidence, field)
+        for evidence_id in item.get("evidence_ids", []):
+            if evidence[evidence_id]["document_id"] not in item["document_ids"]:
+                raise ValueError(f"{field}: evidence belongs outside the declared searched documents")
     if source is not None:
         check_source(bundle, source, documents, evidence)
 
