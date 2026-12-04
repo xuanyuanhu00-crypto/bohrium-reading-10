@@ -1,6 +1,6 @@
 {
   "scope": "Offline synthetic development self-check; no model or network calls.",
-  "source_sha256": "2635f0bff265e0429eb690fb0988dc6f3308f86adbe880a766ec867abf489cec",
+  "source_sha256": "f738cffd0a24dfb8f3fdb514762e9c65b7a72a4aca1a74ba38341b249b8a47f2",
   "passed": true,
   "checks": [
     {
@@ -16,8 +16,8 @@
     {
       "name": "unit_test_count",
       "passed": true,
-      "minimum": 12,
-      "observed": 17
+      "expected": 12,
+      "observed": 12
     },
     {
       "name": "innovation_ablation",

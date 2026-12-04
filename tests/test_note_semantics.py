@@ -77,6 +77,21 @@ def valid_bundle():
 
 
 class NoteSemanticTests(unittest.TestCase):
+    def test_answer_fields_link_only_to_the_selected_claim_support(self):
+        case = {"case_id": "test", "output_contract": {"strength_28d": "number"}}
+        values = {"strength_28d": 42.6}
+        result = assemble_result.assemble(case, valid_bundle(), values, answer_links={"strength_28d": ["C-OBS"]})
+        self.assertEqual(result["strength_28d"], 42.6)
+        self.assertEqual(result["sources"][0]["answer_links"], [{"field": "strength_28d", "claim_id": "C-OBS"}])
+        self.assertNotIn("answer_links", result["sources"][1])
+        with self.assertRaisesRegex(ValueError, "numeric answer is absent"):
+            assemble_result.assemble(case, valid_bundle(), {"strength_28d": 99},
+                                     answer_links={"strength_28d": ["C-OBS"]})
+        with self.assertRaisesRegex(ValueError, "unknown claim"):
+            assemble_result.assemble(case, valid_bundle(), values, answer_links={"strength_28d": ["C-MISSING"]})
+        with self.assertRaisesRegex(ValueError, "needs a supplied case answer"):
+            assemble_result.assemble(case, valid_bundle(), {}, answer_links={"strength_28d": ["C-OBS"]})
+
     def assert_invalid(self, bundle, text):
         with self.assertRaisesRegex(ValueError, text):
             validate_note.validate_note(bundle)
